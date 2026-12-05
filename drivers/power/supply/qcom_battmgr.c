@@ -68,6 +68,13 @@ enum qcom_battmgr_variant {
 #define BATT_VOLT_MAX			8
 #define BATT_CURR_NOW			9
 #define BATT_CHG_CTRL_LIM		10
+/*
+ * The Nubia RedMagic 11 Pro's firmware disables the charging of the battery
+ * through its own battery property 31 while the buck keeps its input and
+ * powers the system, as its stock kernel does: 0 disables it and -1 leaves
+ * it to the firmware.
+ */
+#define BATT_ZTE_CHG_EN			31
 #define BATT_CHG_CTRL_LIM_MAX		11
 #define BATT_TEMP			12
 #define BATT_TECHNOLOGY			13
@@ -468,6 +475,8 @@ struct qcom_battmgr {
 	 * Applied as a charge current limit of 0.
 	 */
 	bool charge_inhibited;
+	/* The charge is held through BATT_ZTE_CHG_EN, not the current limit. */
+	bool zte_charge_enable;
 	/*
 	 * The battery fell below charge_hold_floor and has not yet climbed
 	 * CHARGE_HOLD_FLOOR_MARGIN above it: a held charge charges again.
@@ -3013,6 +3022,22 @@ static int qcom_battmgr_apply_charge_limit(struct qcom_battmgr *battmgr)
 		return 0;
 
 	/*
+	 * The RedMagic 11 Pro holds the charge through its own property, sent
+	 * each time, since a plug resets it; the current limit then keeps only
+	 * the thermal and host limits.
+	 */
+	if (battmgr->zte_charge_enable) {
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+						    BATT_ZTE_CHG_EN, held ? 0 : U32_MAX);
+		if (ret) {
+			dev_err(battmgr->dev, "failed to %s the charge: %d\n",
+				held ? "hold" : "release", ret);
+			return ret;
+		}
+		held = false;
+	}
+
+	/*
 	 * A charge current of 0 holds the charge: the input stays on and
 	 * carries the system, and the battery is neither charged nor used
 	 * while the charger covers the load.
@@ -3107,7 +3132,8 @@ static void qcom_battmgr_hold_worker(struct work_struct *work)
 	keep = online && (battmgr->charge_inhibited || battmgr->threshold_hold ||
 			  limit->state || limit->host_ua);
 	WRITE_ONCE(battmgr->hold_resending, keep);
-	if (keep) {
+	/* The RedMagic 11 Pro's property is sent again as it is. */
+	if (keep && !battmgr->zte_charge_enable) {
 		u32 other = qcom_battmgr_charge_held(battmgr) ? CHARGE_LIMIT_OTHER_UA : 0;
 
 		qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
@@ -3880,6 +3906,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->variant = (unsigned long)match->data;
 	else
 		battmgr->variant = QCOM_BATTMGR_SM8350;
+
+	/* Its firmware holds the charge through its own property. */
+	battmgr->zte_charge_enable = battmgr->variant == QCOM_BATTMGR_SM8550 &&
+				     of_machine_is_compatible("nubia,nx809j");
 
 	/* No end threshold: the firmware ends the charge. */
 	battmgr->oplus.end_threshold = 100;
